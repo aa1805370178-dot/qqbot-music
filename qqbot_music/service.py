@@ -29,7 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from . import config
-from .library import Library, norm
+from .library import Library, language, norm
 
 
 def log(msg: str) -> None:
@@ -371,6 +371,12 @@ def _h_reload(svc, ctx: _Ctx) -> _Response:
     return _json_response({"ok": True})
 
 
+@_route("GET", "/library/songs")
+def _h_get_library_songs(svc, ctx: _Ctx) -> _Response:
+    """曲库整体状态：每首歌的基础信息和唱过的缓存标志，可按 q/lang/status 过滤。"""
+    return _json_response(svc.get_library_songs(ctx.query.get("q", ""), ctx.query.get("lang", ""), ctx.query.get("status", "")))
+
+
 class Service:
     def __init__(self, cfg):
         self.cfg = cfg
@@ -427,6 +433,54 @@ class Service:
     def random(self, lang: str = "", artist: str = "") -> dict:
         songs = self.lib.ready(lang, artist)
         return self.entry(random.choice(songs)) if songs else {"status": "unknown"}
+
+    def get_library_songs(self, q: str = "", lang: str = "", status: str = "") -> dict:
+        """曲库整体状态：基础信息加唱过的缓存标志，q/lang/status 都可选，同时给则都要满足。"""
+        from .sing import cache_key  # 延迟导入：这个接口不该拖上 numpy
+        ck = cache_key(self.cfg)
+        qn = norm(q)
+        out = []
+        for sid, e in self.lib.load().items():
+            if lang and language(e) != lang:
+                continue
+            if status and e.get("status", "") != status:
+                continue
+            if qn and qn not in norm(e.get("title", "")) + norm(e.get("artist", "")):
+                continue
+            sung_dir = os.path.join(self.lib.dir, "sung")
+            out.append({
+                "id": sid,
+                "title": e.get("title", ""),
+                "artist": e.get("artist", ""),
+                "status": e.get("status", ""),
+                "duration": e.get("duration"),
+                "chorus": e.get("chorus"),
+                "lang": language(e),
+                "sung": os.path.exists(os.path.join(sung_dir, f"{sid}_chorus_{ck}.wav")),
+                "sung_full": os.path.exists(os.path.join(sung_dir, f"{sid}_full_{ck}.wav")),
+                "error": e.get("error", ""),
+            })
+        return {"songs": out, "total": len(out)}
+
+    def song_files(self, sid: str) -> dict:
+        """一首歌相关的实际文件位置，给内部操作用；不存在的是 None / 空列表。"""
+        stems = self.lib.stem_dir(sid)
+        covers = []
+        cover_dir = os.path.join(self.lib.dir, "covers")
+        for f in os.listdir(cover_dir) if os.path.isdir(cover_dir) else []:
+            if not f.endswith(".json"):
+                continue
+            with open(os.path.join(cover_dir, f), encoding="utf-8") as fh:
+                if json.load(fh).get("sid") == sid:
+                    covers.append(os.path.join(cover_dir, f[:-5] + ".wav"))
+        vocals = os.path.join(stems, "vocals.flac")
+        instrumental = os.path.join(stems, "instrumental.flac")
+        return {
+            "audio": self.lib.audio_path(sid),
+            "vocals": vocals if os.path.exists(vocals) else None,
+            "instrumental": instrumental if os.path.exists(instrumental) else None,
+            "covers": covers,
+        }
 
     def learn(self, title: str, artist: str = "") -> dict:
         st = self.status(title, artist)
