@@ -15,6 +15,7 @@
                                          进度和结果在曲库目录 covers/<id>.json、covers/<id>.wav
   POST /tts   {"text"}                 → audio/wav：用音色录音克隆的声音念这段字（Qwen3-TTS），响应头 X-TTS-Mode: icl / xvec
   GET  /library/songs                  → {"songs": [基础信息…], "total": N}：曲库整体状态，可按 q/lang/status 过滤
+  GET  /library/sing?id=歌曲id&full=1   → 和 /sing 一样唱一首，参数走 query；浏览器和 audio 标签可以直接用
 
 一次只用一个模型，其他请求排队。显存小于 8G 时换声、说话克隆、分离轮流占显存：要用哪个先卸掉别的，下次用到再加载。
 闲置 [service] idle_minutes 分钟自己退出。
@@ -484,9 +485,22 @@ def _h_reload(svc, ctx: _Ctx) -> _Response:
 
 
 @_route("GET", "/library/songs")
-def _h_get_library_songs(svc, ctx: _Ctx) -> _Response:
+def _h_library_songs(svc, ctx: _Ctx) -> _Response:
     """曲库整体状态：每首歌的基础信息和唱过的缓存标志，可按 q/lang/status 过滤。"""
     return _json_response(svc.get_library_songs(ctx.query.get("q", ""), ctx.query.get("lang", ""), ctx.query.get("status", "")))
+
+
+@_route("GET", "/library/sing")
+def _h_library_sing(svc, ctx: _Ctx) -> _Response:
+    """和 /sing 一样唱一首，参数走 query：?id=歌曲id&full=1（默认只唱副歌）。"""
+    sid = ctx.query.get("id", "")
+    if svc.lib.load().get(sid, {}).get("status") != "ready":
+        return _json_response({"error": f"曲库里没有会唱的 {sid}"}, 400)
+    try:
+        audio = svc.sing(sid, ctx.query.get("full", "") in ("1", "true"))
+    except Exception as ex:  # 唱失败告诉调用方，服务本身不退
+        return _err_response(ex)
+    return _Response(audio, "audio/wav")
 
 
 class Service:
