@@ -564,7 +564,9 @@ class Service:
         return self.entry(random.choice(songs)) if songs else {"status": "unknown"}
 
     def get_library_songs(self, q: str = "", lang: str = "", status: str = "") -> dict:
-        """曲库整体状态：基础信息加唱过的缓存标志，q/lang/status 都可选，同时给则都要满足。"""
+        """曲库整体状态：基础信息加唱过的缓存标志，q/lang/status 都可选，同时给则都要满足。
+
+        q 逐个字段匹配（id、歌名、歌手、source 的文件名），字段之间不拼接，避免串字误命中。"""
         from .sing import cache_key  # sing 会连带导入 post/librosa，用到再导
         ck = cache_key(self.cfg)
         qn = norm(q)
@@ -576,8 +578,11 @@ class Service:
                 continue
             if status and e.get("status", "") != status:
                 continue
-            if qn and qn not in norm(e.get("title", "")) + norm(e.get("artist", "")):
-                continue
+            if qn:
+                source = e.get("source", "")
+                filename = os.path.basename(source.split("?", 1)[0])  # URL 带查询参数时只取路径部分
+                if not any(qn in norm(x) for x in (sid, e.get("title", ""), e.get("artist", ""), filename)):
+                    continue
             out.append({
                 "id": sid,
                 "title": e.get("title", ""),
