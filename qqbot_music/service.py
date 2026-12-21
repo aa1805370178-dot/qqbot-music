@@ -6,6 +6,8 @@
   POST /learn {"title", "artist"}       → 不会就在后台学（子进程：搜索 → 下载 → 整首分离 → 定副歌），马上返回状态
   POST /sing  {"id", "full": false}     → audio/wav；默认只唱副歌
   POST /add   {"path", "title", "artist"} → 导入本机的音频文件，后台学（不联网下载），状态同 /learn
+  POST /library/learn              → multipart/form-data：file=音频文件、title=歌名、artist=歌手（可选）；
+                                     存 uploads/ 后按 /add 学，马上返回状态；同内容已会的直接给信息
   GET  /learning                       → {"learning": [歌名], "failed": {歌名: 原因}}（管理页用）
   POST /reload                         → 音色录音换了，重新算参考音（管理页用）
   POST /cover {"path", "name"}         → 本机一个音频文件整首翻唱（不进曲库），后台做，马上返回 {"id"}；
@@ -404,6 +406,14 @@ def _h_add(svc, ctx: _Ctx) -> _Response:
                                   str(ctx.body.get("artist", "")).strip()))
 
 
+@_route("POST", "/library/learn")
+def _h_library_learn(svc, ctx: _Ctx) -> _Response:
+    try:
+        return _json_response(svc.upload_learn(ctx.fields, ctx.file[0], ctx.file[1]))
+    except ValueError as ex:
+        return _json_response({"error": str(ex)}, 400)
+
+
 @_route("POST", "/sing")
 def _h_sing(svc, ctx: _Ctx) -> _Response:
     sid = str(ctx.body.get("id", ""))
@@ -579,6 +589,36 @@ class Service:
             self._start(title, artist, ["add", path, title, artist])
         return {"status": "learning"}
 
+    def upload_learn(self, fields: dict, path: str, name: str) -> dict:
+        """multipart 上传的学歌入口：同内容已会的直接给信息，否则存 uploads/ 后走 add。"""
+        import hashlib
+        title = str(fields.get("title", "")).strip()
+        artist = str(fields.get("artist", "")).strip()
+        if not (title and path and os.path.isfile(path)):
+            raise ValueError("要有歌名和音频文件")
+        ext = os.path.splitext(name)[1].lower()
+        if ext not in (".mp3", ".m4a", ".flac", ".wav", ".ogg", ".aac", ".opus", ".webm", ".mp4"):
+            os.remove(path)  # 参数不对，临时文件不留着
+            raise ValueError(f"只收音频文件（{' / '.join(e.lstrip('.') for e in ('.mp3', '.m4a', '.flac', '.wav', '.ogg', '.aac', '.opus', '.webm', '.mp4'))}）")
+        h = hashlib.md5()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        sid = "local_" + h.hexdigest()[:10]  # 和 Library.add 的 sid 算法一致
+        e = self.lib.load().get(sid)
+        if e and e.get("status") == "ready":
+            return self.entry(sid)
+        d = os.path.join(self.lib.dir, "uploads")
+        os.makedirs(d, exist_ok=True)
+        for f in os.listdir(d):  # 学完就复制进 audio/ 了，上传的原件留一天
+            p = os.path.join(d, f)
+            if time.time() - os.path.getmtime(p) > 86400:
+                os.remove(p)
+        safe = re.sub(r"[^\w.-]+", "_", os.path.splitext(name)[0])[:60]
+        saved = os.path.join(d, f"{int(time.time())}_{safe}{ext}")
+        shutil.move(path, saved)
+        return self.add(saved, title, artist)
+
     def learning_state(self) -> dict:
         return self._learning.state()
 
@@ -590,8 +630,11 @@ class Service:
         """子进程学：分离器和换声后端的代码有同名包，不能放一个进程里。"""
         with self.lock:
             self._gpu.unload()
+            env = {**os.environ, "PYTHONUTF8": "1"}
+            if cfg_path := os.environ.get("QQBOT_MUSIC_CONFIG"):  # 子进程不继承环境里的配置路径，得显式传
+                env["QQBOT_MUSIC_CONFIG"] = cfg_path
             r = subprocess.run([sys.executable, "-m", "qqbot_music", *cmd],
-                               cwd=config.ROOT, env={**os.environ, "PYTHONUTF8": "1"},
+                               cwd=config.ROOT, env=env,
                                capture_output=True, text=True, encoding="utf-8", errors="ignore")
             self.last_used = time.time()
         sid = self.lib.find(title, artist)
