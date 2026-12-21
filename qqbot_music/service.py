@@ -12,6 +12,7 @@
   POST /cover {"id"}                   → 曲库里会唱的歌整首翻唱（用分离好的音轨，不用再分离），同上；
                                          进度和结果在曲库目录 covers/<id>.json、covers/<id>.wav
   POST /tts   {"text"}                 → audio/wav：用音色录音克隆的声音念这段字（Qwen3-TTS），响应头 X-TTS-Mode: icl / xvec
+  GET  /library/songs                  → {"songs": [基础信息…], "total": N}：曲库整体状态，可按 q/lang/status 过滤
 
 一次只用一个模型，其他请求排队。显存小于 8G 时换声、说话克隆、分离轮流占显存：要用哪个先卸掉别的，下次用到再加载。
 闲置 [service] idle_minutes 分钟自己退出。
@@ -92,12 +93,10 @@ class _Gpu:
     显存小于 8G 时装不下两个，要用哪个先卸掉别的；加载前顺手结束
     free_ports 里配置的端口上的进程（比如同卡上的其他 TTS 服务）。"""
 
-    def __init__(self, cfg, lock: threading.Lock):
+    def __init__(self, cfg):
         self.cfg = cfg
-        self.lock = lock
         self.converter = None
         self.tts = None
-
     @staticmethod
     def _small_gpu() -> bool:
         import torch
@@ -155,11 +154,12 @@ class _Covers:
     status 依次 queued → separating（仅上传文件的路径要）→ converting → done / failed。
     服务重启时把没做完的标成 failed，不然管理页一直显示在做。"""
 
-    def __init__(self, cfg, lib: Library, gpu: _Gpu, lock: threading.Lock):
+    def __init__(self, cfg, lib: Library, gpu: _Gpu, lock: threading.Lock, on_finish=None):
         self.cfg = cfg
         self.lib = lib
         self.gpu = gpu
         self.lock = lock
+        self.on_finish = on_finish
         self.running_count = 0
         self._mark_stale()
 
@@ -228,6 +228,8 @@ class _Covers:
             log(f"整首翻唱 {cid} 失败：{ex}")
         finally:
             self.running_count -= 1
+            if self.on_finish is not None:
+                self.on_finish()
 
     def _cover_song(self, cid: str, sid: str) -> float:
         """曲库里的歌：音轨已经分离好，直接整首换声（结果也进唱过的缓存，QQ 里要整首能直接用）。"""
@@ -383,8 +385,11 @@ class Service:
         self.lib = Library(cfg)
         self.lock = threading.Lock()  # 一次只用一个 GPU 任务（唱或学）
         self._learning = _Learning()
-        self._gpu = _Gpu(cfg, self.lock)
-        self._covers = _Covers(cfg, self.lib, self._gpu, self.lock)
+        self._gpu = _Gpu(cfg)
+        self._covers = _Covers(cfg, self.lib, self._gpu, self.lock, on_finish=self._touch)
+        self.last_used = time.time()
+
+    def _touch(self) -> None:
         self.last_used = time.time()
 
     # 兼容旧属性名：外部（管理页、脚本）按名字读这些
@@ -403,7 +408,7 @@ class Service:
 
     @property
     def errors(self) -> dict[str, str]:
-        return {k: v["error"] for k, v in self._learning._items.items()}
+        return {k: v["error"] for k, v in self._learning._items.items() if v["error"]}
 
     @property
     def titles(self) -> dict[str, str]:
@@ -436,18 +441,19 @@ class Service:
 
     def get_library_songs(self, q: str = "", lang: str = "", status: str = "") -> dict:
         """曲库整体状态：基础信息加唱过的缓存标志，q/lang/status 都可选，同时给则都要满足。"""
-        from .sing import cache_key  # 延迟导入：这个接口不该拖上 numpy
+        from .sing import cache_key  # sing 会连带导入 post/librosa，用到再导
         ck = cache_key(self.cfg)
         qn = norm(q)
+        sung_dir = os.path.join(self.lib.dir, "sung")
         out = []
         for sid, e in self.lib.load().items():
-            if lang and language(e) != lang:
+            lang_of = language(e)
+            if lang and lang_of != lang:
                 continue
             if status and e.get("status", "") != status:
                 continue
             if qn and qn not in norm(e.get("title", "")) + norm(e.get("artist", "")):
                 continue
-            sung_dir = os.path.join(self.lib.dir, "sung")
             out.append({
                 "id": sid,
                 "title": e.get("title", ""),
@@ -455,7 +461,7 @@ class Service:
                 "status": e.get("status", ""),
                 "duration": e.get("duration"),
                 "chorus": e.get("chorus"),
-                "lang": language(e),
+                "lang": lang_of,
                 "sung": os.path.exists(os.path.join(sung_dir, f"{sid}_chorus_{ck}.wav")),
                 "sung_full": os.path.exists(os.path.join(sung_dir, f"{sid}_full_{ck}.wav")),
                 "error": e.get("error", ""),
@@ -465,14 +471,17 @@ class Service:
     def song_files(self, sid: str) -> dict:
         """一首歌相关的实际文件位置，给内部操作用；不存在的是 None / 空列表。"""
         stems = self.lib.stem_dir(sid)
-        covers = []
         cover_dir = os.path.join(self.lib.dir, "covers")
+        covers = []
         for f in os.listdir(cover_dir) if os.path.isdir(cover_dir) else []:
             if not f.endswith(".json"):
                 continue
             with open(os.path.join(cover_dir, f), encoding="utf-8") as fh:
-                if json.load(fh).get("sid") == sid:
-                    covers.append(os.path.join(cover_dir, f[:-5] + ".wav"))
+                if json.load(fh).get("sid") != sid:
+                    continue
+            wav = os.path.join(cover_dir, f[:-5] + ".wav")
+            if os.path.exists(wav):  # 排队中和失败的翻唱还没有 wav
+                covers.append(wav)
         vocals = os.path.join(stems, "vocals.flac")
         instrumental = os.path.join(stems, "instrumental.flac")
         return {
