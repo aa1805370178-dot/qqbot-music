@@ -293,25 +293,24 @@ class _Ctx:
 
 
 def _read_multipart(rfile, content_length: int, max_bytes: int, boundary: str) -> tuple[dict, str, str]:
-    """流式解析 multipart/form-data 请求体：文本字段攒内存，名为 file 的部分写临时文件。
+    """解析 multipart/form-data 请求体：文本字段进 dict，名为 file 的部分写临时文件。
 
-    boundary 从 Content-Type 头解析后传入。返回 (文本字段, 临时文件路径, 原始文件名)；
-    没有 file 部分时路径为空字符串。解析失败或超限抛 ValueError（消息直接给用户）。
-    每个 part 的内容整个攒在缓冲区里再处理：上限 200MB，内存换简单，边界情况少。"""
+    返回 (文本字段, 临时文件路径, 原始文件名)；没有 file 部分时路径为空字符串。
+    失败或超限抛 ValueError，消息直接给用户。"""
     if content_length <= 0:
         raise ValueError("文件为空或超过 200MB")
-    # 文件内容里也会出现 --，必须按完整的 \r\n--boundary 匹配，不能见 -- 就切
+    # 音频内容里也有 --，按完整的 \r\n--boundary 匹配才不会切错
     delim = b"\r\n--" + boundary.encode()
     fields: dict[str, str] = {}
     tmp_path, tmp_file = "", None
     fname = ""
     buf = b""
     total = 0
-    head = b""       # 当前 part 头部已收到的部分
-    cur_name = ""    # 当前 part 的 name
+    head = b""
+    cur_name = ""
     in_head = True
     body_done = False
-    first_file = False  # 当前 part 是不是第一个 file 部分（多个 file 取第一个）
+    first_file = False
 
     while total < content_length and not body_done:
         chunk = rfile.read(min(65536, content_length - total))
@@ -347,7 +346,7 @@ def _read_multipart(rfile, content_length: int, max_bytes: int, boundary: str) -
                 else:
                     part_fname = ""
                 head = b""
-                # 多个 file 部分取第一个；文本字段不碰已记下的文件名
+                # 多个 file 部分取第一个
                 if cur_name == "file" and part_fname and not tmp_path:
                     fname = part_fname
                     first_file = True
@@ -361,24 +360,23 @@ def _read_multipart(rfile, content_length: int, max_bytes: int, boundary: str) -
                 break  # 内容跨块，等下一块
             body = buf[:cut]
             buf = buf[cut + len(delim):]
-            if buf.startswith(b"--"):  # 结束分隔 --boundary--
+            if buf.startswith(b"--"):
                 buf = b""
                 body_done = True
-            # 收掉这个 part：第一个 file 部分写临时文件，后面的 file 部分丢掉
             if cur_name == "file" and tmp_file is not None and first_file:
                 tmp_file.write(body)
             elif cur_name and cur_name != "file":
                 fields[cur_name] = body.decode("utf-8", "replace")
             in_head = True
     if not body_done:
-        # 客户端没发结束分隔（--boundary--）：buf 里剩下的是当前 part 的尾部
+        # 有的客户端不发结束分隔 --boundary--，把剩下的尾部收掉
         if cur_name == "file" and tmp_file is not None:
             tmp_file.write(buf)
         elif cur_name and cur_name != "file" and buf:
             fields[cur_name] = buf.decode("utf-8", "replace")
     if tmp_file is not None:
         tmp_file.close()
-    if total < content_length:  # 连接中途断了：body 没收完
+    if total < content_length:
         if tmp_path:
             os.remove(tmp_path)
         raise ValueError("上传中断：body 没收完")
@@ -649,7 +647,7 @@ class Service:
             return self.add(saved, title, artist)
         finally:
             if path and os.path.exists(path):
-                os.remove(path)  # move 成功后 path 已不在；失败或短路时临时文件不留着
+                os.remove(path)  # move 成功后 path 已不在；这里只清失败和短路路径的临时文件
 
     def learning_state(self) -> dict:
         return self._learning.state()
