@@ -38,6 +38,7 @@ from . import config
 from .library import Library, language, norm
 
 MAX_UPLOAD = 200 * 2**20  # 和管理页 admin.py 的 MAX_UPLOAD 一致
+AUDIO_EXTS = (".mp3", ".m4a", ".flac", ".wav", ".ogg", ".aac", ".opus", ".webm", ".mp4")  # 和 admin.py save_upload 的白名单一致
 
 
 def log(msg: str) -> None:
@@ -291,71 +292,99 @@ class _Ctx:
     file: tuple = ("", "")                      # POST multipart 的 (临时文件路径, 原始文件名)
 
 
-def _read_multipart(rfile, content_length: int, max_bytes: int) -> tuple[dict, str, str]:
+def _read_multipart(rfile, content_length: int, max_bytes: int, boundary: str) -> tuple[dict, str, str]:
     """流式解析 multipart/form-data 请求体：文本字段攒内存，名为 file 的部分写临时文件。
 
-    返回 (文本字段, 临时文件路径, 原始文件名)；没有 file 部分时路径为空字符串。
-    解析失败或超限抛 ValueError（消息直接给用户）。"""
+    boundary 从 Content-Type 头解析后传入。返回 (文本字段, 临时文件路径, 原始文件名)；
+    没有 file 部分时路径为空字符串。解析失败或超限抛 ValueError（消息直接给用户）。
+    每个 part 的内容整个攒在缓冲区里再处理：上限 200MB，内存换简单，边界情况少。"""
     if content_length <= 0:
         raise ValueError("文件为空或超过 200MB")
-    # 按 boundary 逐块扫：缓冲里找不到完整 part 就把尾巴留到下一块，避免一次读太多进内存
-    sep_re = re.compile(rb"--[^\r\n]+")
+    # 文件内容里也会出现 --，必须按完整的 \r\n--boundary 匹配，不能见 -- 就切
+    delim = b"\r\n--" + boundary.encode()
     fields: dict[str, str] = {}
     tmp_path, tmp_file = "", None
+    fname = ""
     buf = b""
     total = 0
-    header_done = False
-    cur_name = ""
-    # 逐块读，攒够一个完整 part（以 --boundary 结束）为止
-    while total < content_length:
+    head = b""       # 当前 part 头部已收到的部分
+    cur_name = ""    # 当前 part 的 name
+    in_head = True
+    body_done = False
+    first_file = False  # 当前 part 是不是第一个 file 部分（多个 file 取第一个）
+
+    while total < content_length and not body_done:
         chunk = rfile.read(min(65536, content_length - total))
         if not chunk:
             break
         total += len(chunk)
         if total > max_bytes:
+            if tmp_file is not None:
+                tmp_file.close()
+                os.remove(tmp_path)
             raise ValueError("文件为空或超过 200MB")
         buf += chunk
-        # 在 buf 里按 --boundary 切 part
-        while True:
-            m = sep_re.search(buf)
-            if not m:
-                break
-            # part 头部：到第一个空行为止
-            head_end = buf.find(b"\r\n\r\n", m.end())
-            if head_end < 0:
-                break  # 头部还没收完，等下一块
-            head = buf[m.end():head_end].decode("utf-8", "replace")
-            body_start = head_end + 4
-            # part 结束：下一个 --boundary（前面有 \r\n）或结尾 --boundary--
-            nxt = sep_re.search(buf, body_start)
-            if nxt is None:
-                break  # part 还没收完
-            body = buf[body_start:nxt.start() - 2]  # 去掉结尾的 \r\n
-            disp = next((l for l in head.splitlines() if l.lower().startswith("content-disposition")), "")
-            name_m = re.search(r'name="([^"]*)"', disp)
-            cur_name = name_m.group(1) if name_m else ""
-            file_m = re.search(r'filename="([^"]*)"', disp)
-            ext_m = re.search(r"filename\*=([^']*)'[^']*'?([^\";\r\n]+)", disp)
-            if file_m:
-                fname = unquote(file_m.group(1))
-            elif ext_m:
-                fname = unquote(ext_m.group(2))
-            else:
-                fname = ""
-            if cur_name == "file" and fname:
-                if tmp_file is None:
+        while not body_done:
+            if in_head:
+                end = buf.find(b"\r\n\r\n")
+                if end < 0:
+                    head += buf
+                    buf = b""
+                    break  # 头部跨块，等下一块
+                head += buf[:end]
+                buf = buf[end + 4:]
+                in_head = False
+                head_s = head.decode("utf-8", "replace")
+                disp = next((l for l in head_s.splitlines() if l.lower().startswith("content-disposition")), "")
+                name_m = re.search(r'name="([^"]*)"', disp)
+                cur_name = name_m.group(1) if name_m else ""
+                file_m = re.search(r'filename="([^"]*)"', disp)
+                ext_m = re.search(r"filename\*=([^']*)'[^']*'?([^\";\r\n]+)", disp)
+                if file_m:
+                    part_fname = unquote(file_m.group(1))
+                elif ext_m:
+                    part_fname = unquote(ext_m.group(2))
+                else:
+                    part_fname = ""
+                head = b""
+                # 多个 file 部分取第一个；文本字段不碰已记下的文件名
+                if cur_name == "file" and part_fname and not tmp_path:
+                    fname = part_fname
+                    first_file = True
                     fd, tmp_path = tempfile.mkstemp(prefix="qqbot_music_upload_")
                     tmp_file = os.fdopen(fd, "wb")
+                else:
+                    first_file = False
+                continue
+            cut = buf.find(delim)
+            if cut < 0:
+                break  # 内容跨块，等下一块
+            body = buf[:cut]
+            buf = buf[cut + len(delim):]
+            if buf.startswith(b"--"):  # 结束分隔 --boundary--
+                buf = b""
+                body_done = True
+            # 收掉这个 part：第一个 file 部分写临时文件，后面的 file 部分丢掉
+            if cur_name == "file" and tmp_file is not None and first_file:
                 tmp_file.write(body)
-            elif cur_name:
+            elif cur_name and cur_name != "file":
                 fields[cur_name] = body.decode("utf-8", "replace")
-            buf = buf[nxt.start():]
+            in_head = True
+    if not body_done:
+        # 客户端没发结束分隔（--boundary--）：buf 里剩下的是当前 part 的尾部
+        if cur_name == "file" and tmp_file is not None:
+            tmp_file.write(buf)
+        elif cur_name and cur_name != "file" and buf:
+            fields[cur_name] = buf.decode("utf-8", "replace")
     if tmp_file is not None:
         tmp_file.close()
+    if total < content_length:  # 连接中途断了：body 没收完
+        if tmp_path:
+            os.remove(tmp_path)
+        raise ValueError("上传中断：body 没收完")
     if not fields and not tmp_path:
         raise ValueError("body 不是合法的 multipart")
     return fields, tmp_path, fname
-
 
 ROUTES: dict[tuple[str, str], object] = {}
 
@@ -594,30 +623,33 @@ class Service:
         import hashlib
         title = str(fields.get("title", "")).strip()
         artist = str(fields.get("artist", "")).strip()
-        if not (title and path and os.path.isfile(path)):
-            raise ValueError("要有歌名和音频文件")
-        ext = os.path.splitext(name)[1].lower()
-        if ext not in (".mp3", ".m4a", ".flac", ".wav", ".ogg", ".aac", ".opus", ".webm", ".mp4"):
-            os.remove(path)  # 参数不对，临时文件不留着
-            raise ValueError(f"只收音频文件（{' / '.join(e.lstrip('.') for e in ('.mp3', '.m4a', '.flac', '.wav', '.ogg', '.aac', '.opus', '.webm', '.mp4'))}）")
-        h = hashlib.md5()
-        with open(path, "rb") as f:
-            for chunk in iter(lambda: f.read(1 << 20), b""):
-                h.update(chunk)
-        sid = "local_" + h.hexdigest()[:10]  # 和 Library.add 的 sid 算法一致
-        e = self.lib.load().get(sid)
-        if e and e.get("status") == "ready":
-            return self.entry(sid)
-        d = os.path.join(self.lib.dir, "uploads")
-        os.makedirs(d, exist_ok=True)
-        for f in os.listdir(d):  # 学完就复制进 audio/ 了，上传的原件留一天
-            p = os.path.join(d, f)
-            if time.time() - os.path.getmtime(p) > 86400:
-                os.remove(p)
-        safe = re.sub(r"[^\w.-]+", "_", os.path.splitext(name)[0])[:60]
-        saved = os.path.join(d, f"{int(time.time())}_{safe}{ext}")
-        shutil.move(path, saved)
-        return self.add(saved, title, artist)
+        try:
+            if not (title and path and os.path.isfile(path)):
+                raise ValueError("要有歌名和音频文件")
+            ext = os.path.splitext(name)[1].lower()
+            if ext not in AUDIO_EXTS:
+                raise ValueError(f"只收音频文件（{' / '.join(e.lstrip('.') for e in AUDIO_EXTS)}）")
+            h = hashlib.md5()
+            with open(path, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+            sid = "local_" + h.hexdigest()[:10]  # 和 Library.add 的 sid 算法一致
+            e = self.lib.load().get(sid)
+            if e and e.get("status") == "ready":
+                return self.entry(sid)
+            d = os.path.join(self.lib.dir, "uploads")
+            os.makedirs(d, exist_ok=True)
+            for f in os.listdir(d):  # 学完就复制进 audio/ 了，上传的原件留一天
+                p = os.path.join(d, f)
+                if time.time() - os.path.getmtime(p) > 86400:
+                    os.remove(p)
+            safe = re.sub(r"[^\w.-]+", "_", os.path.splitext(name)[0])[:60]
+            saved = os.path.join(d, f"{int(time.time())}_{safe}{ext}")
+            shutil.move(path, saved)
+            return self.add(saved, title, artist)
+        finally:
+            if path and os.path.exists(path):
+                os.remove(path)  # move 成功后 path 已不在；失败或短路时临时文件不留着
 
     def learning_state(self) -> dict:
         return self._learning.state()
@@ -631,8 +663,6 @@ class Service:
         with self.lock:
             self._gpu.unload()
             env = {**os.environ, "PYTHONUTF8": "1"}
-            if cfg_path := os.environ.get("QQBOT_MUSIC_CONFIG"):  # 子进程不继承环境里的配置路径，得显式传
-                env["QQBOT_MUSIC_CONFIG"] = cfg_path
             r = subprocess.run([sys.executable, "-m", "qqbot_music", *cmd],
                                cwd=config.ROOT, env=env,
                                capture_output=True, text=True, encoding="utf-8", errors="ignore")
@@ -709,8 +739,8 @@ def make_handler(svc: Service):
         def do_POST(self) -> None:
             u = urlparse(self.path)
             ctype = self.headers.get("Content-Type", "")
-            if ctype.startswith("multipart/form-data") and u.path == "/library/learn":
-                return self._post_multipart(u.path)
+            if ctype.startswith("multipart/form-data"):
+                return self._post_multipart(u.path, ctype)
             try:
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
             except ValueError:
@@ -720,7 +750,10 @@ def make_handler(svc: Service):
                 return self._not_found()
             self._write(fn(svc, _Ctx(body=body)))
 
-        def _post_multipart(self, path: str) -> None:
+        def _post_multipart(self, path: str, ctype: str) -> None:
+            boundary = (re.search(r'boundary="?([^";]+)', ctype) or [None, ""])[1]
+            if not boundary:
+                return self._write(_json_response({"error": "Content-Type 里要有 boundary"}, 400))
             raw = self.headers.get("Content-Length")
             if raw is None:
                 return self._write(_json_response({"error": "要有 Content-Length"}, 400))
@@ -731,9 +764,11 @@ def make_handler(svc: Service):
             if n <= 0 or n > MAX_UPLOAD:
                 return self._write(_json_response({"error": "文件为空或超过 200MB"}, 400))
             try:
-                fields, tmp_path, filename = _read_multipart(self.rfile, n, MAX_UPLOAD)
+                fields, tmp_path, filename = _read_multipart(self.rfile, n, MAX_UPLOAD, boundary)
             except ValueError as ex:
                 return self._write(_json_response({"error": str(ex)}, 400))
+            except OSError as ex:  # 传到一半连接断了
+                return self._write(_json_response({"error": f"上传中断：{ex}"}, 400))
             fn = ROUTES.get(("POST", path))
             if fn is None:
                 if tmp_path:
