@@ -21,16 +21,21 @@
 import json
 import os
 import random
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from . import config
 from .library import Library, language, norm
+
+MAX_UPLOAD = 200 * 2**20  # 和管理页 admin.py 的 MAX_UPLOAD 一致
 
 
 def log(msg: str) -> None:
@@ -280,6 +285,74 @@ class _Response:
 class _Ctx:
     query: dict = field(default_factory=dict)  # GET 的查询参数
     body: dict = field(default_factory=dict)   # POST 已解析的 JSON
+    fields: dict = field(default_factory=dict)  # POST multipart 的文本字段
+    file: tuple = ("", "")                      # POST multipart 的 (临时文件路径, 原始文件名)
+
+
+def _read_multipart(rfile, content_length: int, max_bytes: int) -> tuple[dict, str, str]:
+    """流式解析 multipart/form-data 请求体：文本字段攒内存，名为 file 的部分写临时文件。
+
+    返回 (文本字段, 临时文件路径, 原始文件名)；没有 file 部分时路径为空字符串。
+    解析失败或超限抛 ValueError（消息直接给用户）。"""
+    if content_length <= 0:
+        raise ValueError("文件为空或超过 200MB")
+    # 按 boundary 逐块扫：缓冲里找不到完整 part 就把尾巴留到下一块，避免一次读太多进内存
+    sep_re = re.compile(rb"--[^\r\n]+")
+    fields: dict[str, str] = {}
+    tmp_path, tmp_file = "", None
+    buf = b""
+    total = 0
+    header_done = False
+    cur_name = ""
+    # 逐块读，攒够一个完整 part（以 --boundary 结束）为止
+    while total < content_length:
+        chunk = rfile.read(min(65536, content_length - total))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise ValueError("文件为空或超过 200MB")
+        buf += chunk
+        # 在 buf 里按 --boundary 切 part
+        while True:
+            m = sep_re.search(buf)
+            if not m:
+                break
+            # part 头部：到第一个空行为止
+            head_end = buf.find(b"\r\n\r\n", m.end())
+            if head_end < 0:
+                break  # 头部还没收完，等下一块
+            head = buf[m.end():head_end].decode("utf-8", "replace")
+            body_start = head_end + 4
+            # part 结束：下一个 --boundary（前面有 \r\n）或结尾 --boundary--
+            nxt = sep_re.search(buf, body_start)
+            if nxt is None:
+                break  # part 还没收完
+            body = buf[body_start:nxt.start() - 2]  # 去掉结尾的 \r\n
+            disp = next((l for l in head.splitlines() if l.lower().startswith("content-disposition")), "")
+            name_m = re.search(r'name="([^"]*)"', disp)
+            cur_name = name_m.group(1) if name_m else ""
+            file_m = re.search(r'filename="([^"]*)"', disp)
+            ext_m = re.search(r"filename\*=([^']*)'[^']*'?([^\";\r\n]+)", disp)
+            if file_m:
+                fname = unquote(file_m.group(1))
+            elif ext_m:
+                fname = unquote(ext_m.group(2))
+            else:
+                fname = ""
+            if cur_name == "file" and fname:
+                if tmp_file is None:
+                    fd, tmp_path = tempfile.mkstemp(prefix="qqbot_music_upload_")
+                    tmp_file = os.fdopen(fd, "wb")
+                tmp_file.write(body)
+            elif cur_name:
+                fields[cur_name] = body.decode("utf-8", "replace")
+            buf = buf[nxt.start():]
+    if tmp_file is not None:
+        tmp_file.close()
+    if not fields and not tmp_path:
+        raise ValueError("body 不是合法的 multipart")
+    return fields, tmp_path, fname
 
 
 ROUTES: dict[tuple[str, str], object] = {}
@@ -591,15 +664,39 @@ def make_handler(svc: Service):
             self._write(fn(svc, _Ctx(query=q)))
 
         def do_POST(self) -> None:
+            u = urlparse(self.path)
+            ctype = self.headers.get("Content-Type", "")
+            if ctype.startswith("multipart/form-data") and u.path == "/library/learn":
+                return self._post_multipart(u.path)
             try:
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
             except ValueError:
                 return self._write(_json_response({"error": "body 要是 JSON"}, 400))
-            u = urlparse(self.path)
             fn = ROUTES.get(("POST", u.path))
             if fn is None:
                 return self._not_found()
             self._write(fn(svc, _Ctx(body=body)))
+
+        def _post_multipart(self, path: str) -> None:
+            raw = self.headers.get("Content-Length")
+            if raw is None:
+                return self._write(_json_response({"error": "要有 Content-Length"}, 400))
+            try:
+                n = int(raw)
+            except ValueError:
+                return self._write(_json_response({"error": "要有 Content-Length"}, 400))
+            if n <= 0 or n > MAX_UPLOAD:
+                return self._write(_json_response({"error": "文件为空或超过 200MB"}, 400))
+            try:
+                fields, tmp_path, filename = _read_multipart(self.rfile, n, MAX_UPLOAD)
+            except ValueError as ex:
+                return self._write(_json_response({"error": str(ex)}, 400))
+            fn = ROUTES.get(("POST", path))
+            if fn is None:
+                if tmp_path:
+                    os.remove(tmp_path)
+                return self._not_found()
+            self._write(fn(svc, _Ctx(fields=fields, file=(tmp_path, filename))))
 
         def log_message(self, *args) -> None:
             pass
